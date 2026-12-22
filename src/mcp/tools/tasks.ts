@@ -5,6 +5,7 @@
  */
 
 import type { InstanceRegistry } from '../../openclaw/registry.js';
+import { formatChatAnswer } from '../../openclaw/client.js';
 import { successResponse, errorResponse, type ToolResponse } from '../../utils/response-helpers.js';
 import { taskManager, type Task, type TaskStatus } from '../tasks/manager.js';
 import { log } from '../../utils/logger.js';
@@ -20,6 +21,8 @@ const MAX_TASK_CONCURRENCY = 20;
 let processorRunning = false;
 let processorRegistry: InstanceRegistry | null = null;
 const runningTasks = new Set<string>();
+/** Abort handles of in-flight gateway requests, so shutdown can stop them. */
+const runningControllers = new Map<string, AbortController>();
 
 function resolveConcurrency(): number {
   const raw = process.env.OPENCLAW_TASK_CONCURRENCY;
@@ -48,6 +51,7 @@ async function processTask(task: Task, registry: InstanceRegistry): Promise<void
 
   const controller = new AbortController();
   taskManager.attachAbortController(task.id, controller);
+  runningControllers.set(task.id, controller);
 
   try {
     const input = task.input as { message: string; session_id?: string };
@@ -67,7 +71,7 @@ async function processTask(task: Task, registry: InstanceRegistry): Promise<void
     if (task.status === 'cancelled') {
       return;
     }
-    taskManager.updateStatus(task.id, 'completed', response.response);
+    taskManager.updateStatus(task.id, 'completed', formatChatAnswer(response));
   } catch (error) {
     // A cancel aborts the request; don't overwrite the cancelled status.
     if (task.status === 'cancelled') {
@@ -75,6 +79,8 @@ async function processTask(task: Task, registry: InstanceRegistry): Promise<void
     }
     const errorMsg = error instanceof Error ? error.message : 'Unknown error';
     taskManager.updateStatus(task.id, 'failed', undefined, errorMsg);
+  } finally {
+    runningControllers.delete(task.id);
   }
 }
 
@@ -95,6 +101,19 @@ async function taskProcessor(): Promise<void> {
 
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+}
+
+/**
+ * Stop the polling loop and abort in-flight task requests. Used when the stdio
+ * client disconnects: nobody is left to read a task result, and the loop's
+ * timer would otherwise keep the process alive forever.
+ */
+export function stopTaskProcessor(): void {
+  processorRunning = false;
+  for (const controller of runningControllers.values()) {
+    controller.abort();
+  }
+  runningControllers.clear();
 }
 
 export function startTaskProcessor(registry: InstanceRegistry): void {

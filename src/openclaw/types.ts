@@ -68,6 +68,8 @@ export interface OpenClawChatResponse {
     completion_tokens: number;
     total_tokens: number;
   };
+  /** True when the gateway stopped at its output-token limit (finish_reason: length). */
+  truncated?: boolean;
 }
 
 export interface OpenClawHealthResponse {

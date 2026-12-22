@@ -21,7 +21,7 @@ The MCP server is a thin proxy — it translates MCP tool calls into OpenAI-comp
 | Tool | Action | Side Effects |
 |------|--------|--------------|
 | `openclaw_chat` | Send a text message to OpenClaw, receive a text response | None in this server; the OpenClaw agent may act on the message with any tool it has |
-| `openclaw_status` | Check if the OpenClaw gateway is reachable | None — health check only |
+| `openclaw_status` | Check if the OpenClaw gateway is reachable and usable (`GET /v1/models`) | None — health check only |
 | `openclaw_chat_async` | Queue a message for async processing, receive a task ID | Creates an in-memory task; same as `openclaw_chat` once it runs |
 | `openclaw_task_status` | Check the status of an async task by ID | None — read-only |
 | `openclaw_task_list` | List all async tasks and their statuses | None — read-only |

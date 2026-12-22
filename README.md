@@ -87,7 +87,7 @@ Then in Claude.ai add a custom MCP connector pointing to `https://your-domain.co
 
 > **Important:** The connector URL **must end with `/mcp`** — that's the Streamable HTTP endpoint. A bare domain (`https://your-domain.com`) hits the server root and returns 404 after OAuth completes.
 
-> **Tip:** Pin a specific version instead of `latest` for production: `ghcr.io/freema/openclaw-mcp:2.0.0`
+> **Tip:** Pin a specific version instead of `latest` for production: `ghcr.io/freema/openclaw-mcp:2.0.1`
 
 > **Use a least-privilege agent.** Set `OPENCLAW_AGENT_ID` to a dedicated OpenClaw agent that only has the tools you want Claude to reach — not your main agent with shell access. See [Security](#security).
 
@@ -166,7 +166,7 @@ See [Installation Guide](docs/installation.md) for details.
 | Tool | Description |
 |------|-------------|
 | `openclaw_chat` | Send messages to OpenClaw and get responses |
-| `openclaw_status` | Check OpenClaw gateway health |
+| `openclaw_status` | Check that the gateway is reachable, accepts the token and serves the chat endpoint |
 | `openclaw_instances` | List all configured OpenClaw instances |
 
 ### Async Tools (for long-running operations)

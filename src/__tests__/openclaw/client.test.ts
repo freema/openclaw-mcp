@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { OpenClawClient } from '../../openclaw/client.js';
+import { OpenClawClient, formatChatAnswer } from '../../openclaw/client.js';
 import { OpenClawApiError, OpenClawConnectionError } from '../../utils/errors.js';
 
 describe('OpenClawClient', () => {
@@ -39,7 +39,7 @@ describe('OpenClawClient', () => {
       const c = new OpenClawClient('https://example.com/');
       mockJsonResponse({ status: 'ok' });
       await c.health();
-      expect(fetchSpy.mock.calls[0][0]).toBe('https://example.com/v1/chat/completions');
+      expect(fetchSpy.mock.calls[0][0]).toBe('https://example.com/v1/models');
     });
   });
 
@@ -55,15 +55,53 @@ describe('OpenClawClient', () => {
       expect(result.message).toContain('200');
     });
 
-    it('returns ok when gateway responds with 400 (alive, rejected input)', async () => {
-      fetchSpy.mockResolvedValue({
-        status: 400,
-        statusText: 'Bad Request',
+    /** Answer each probe by path: /v1/models first, then /v1/chat/completions. */
+    function mockProbes(statusByPath: Record<string, number>) {
+      fetchSpy.mockImplementation((url: string) => {
+        const path = new URL(url).pathname;
+        return Promise.resolve({ status: statusByPath[path] ?? 500 });
       });
+    }
+
+    it('falls back to a chat probe when /v1/models is not served, and accepts its 400', async () => {
+      mockProbes({ '/v1/models': 404, '/v1/chat/completions': 400 });
 
       const result = await client.health();
       expect(result.status).toBe('ok');
       expect(result.message).toContain('400');
+      expect(fetchSpy.mock.calls).toHaveLength(2);
+      const body = JSON.parse(fetchSpy.mock.calls[1][1].body);
+      expect(body.model).toBe('health-check');
+      expect(body.max_tokens).toBe(1);
+    });
+
+    it('reports a rejected token as an error, not as healthy', async () => {
+      mockProbes({ '/v1/models': 401 });
+
+      const result = await client.health();
+      expect(result.status).toBe('error');
+      expect(result.message).toContain('401');
+      expect(result.message).toContain('OPENCLAW_GATEWAY_TOKEN');
+    });
+
+    it.each([404, 405])(
+      'reports a disabled chat endpoint (HTTP %i on both probes) as an error',
+      async (status) => {
+        mockProbes({ '/v1/models': status, '/v1/chat/completions': status });
+
+        const result = await client.health();
+        expect(result.status).toBe('error');
+        expect(result.message).toContain(String(status));
+        expect(result.message).toContain('chatCompletions');
+      }
+    );
+
+    it('reports a token rejected by the chat probe as an error', async () => {
+      mockProbes({ '/v1/models': 404, '/v1/chat/completions': 403 });
+
+      const result = await client.health();
+      expect(result.status).toBe('error');
+      expect(result.message).toContain('OPENCLAW_GATEWAY_TOKEN');
     });
 
     it('returns error when gateway responds with 500', async () => {
@@ -90,13 +128,14 @@ describe('OpenClawClient', () => {
       await expect(fastClient.health()).rejects.toThrow(/timed out/);
     });
 
-    it('sends health check to /v1/chat/completions', async () => {
+    it('probes GET /v1/models with the gateway token and runs no agent', async () => {
       fetchSpy.mockResolvedValue({ status: 200 });
       await client.health();
-      expect(fetchSpy.mock.calls[0][0]).toBe('https://openclaw.example.com/v1/chat/completions');
-      const body = JSON.parse(fetchSpy.mock.calls[0][1].body);
-      expect(body.model).toBe('health-check');
-      expect(body.max_tokens).toBe(1);
+      expect(fetchSpy.mock.calls).toHaveLength(1);
+      expect(fetchSpy.mock.calls[0][0]).toBe('https://openclaw.example.com/v1/models');
+      expect(fetchSpy.mock.calls[0][1].method).toBe('GET');
+      expect(fetchSpy.mock.calls[0][1].body).toBeUndefined();
+      expect(fetchSpy.mock.calls[0][1].headers['Authorization']).toBe('Bearer test-token');
     });
   });
 
@@ -130,7 +169,53 @@ describe('OpenClawClient', () => {
       const body = JSON.parse(callArgs[1].body);
       expect(body.model).toBe('openclaw');
       expect(body.messages).toEqual([{ role: 'user', content: 'Hi' }]);
-      expect(body.max_tokens).toBe(4096);
+      // No hard-coded cap: the gateway's own limit applies.
+      expect(body).not.toHaveProperty('max_tokens');
+      expect(result.truncated).toBeUndefined();
+    });
+
+    it('flags an answer the gateway cut off at its token limit', async () => {
+      mockJsonResponse({
+        model: 'm',
+        choices: [
+          { index: 0, message: { role: 'assistant', content: 'partial' }, finish_reason: 'length' },
+        ],
+      });
+
+      const result = await client.chat('Hi');
+      expect(result.truncated).toBe(true);
+      expect(formatChatAnswer(result)).toContain('partial');
+      expect(formatChatAnswer(result)).toContain('finish_reason: length');
+    });
+
+    it('sends a session id with non-Latin-1 characters instead of failing to connect', async () => {
+      // Real fetch throws a TypeError for a header value outside Latin-1.
+      fetchSpy.mockImplementation((_url: string, init: RequestInit) => {
+        new Headers(init.headers as Record<string, string>);
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: { get: () => null },
+          text: () =>
+            Promise.resolve(
+              JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
+            ),
+        });
+      });
+
+      const result = await client.chat('Hi', { sessionId: 'příprava 日本' });
+      expect(result.response).toBe('ok');
+      const init = fetchSpy.mock.calls[0][1];
+      expect(init.headers['x-openclaw-session-key']).toBe(encodeURIComponent('příprava 日本'));
+      // The body is JSON, so it carries the id unchanged.
+      expect(JSON.parse(init.body).session_id).toBe('příprava 日本');
+    });
+
+    it('leaves an ASCII session id unchanged in the header', async () => {
+      mockJsonResponse({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] });
+      await client.chat('Hi', { sessionId: 'project-1 / notes' });
+      expect(fetchSpy.mock.calls[0][1].headers['x-openclaw-session-key']).toBe('project-1 / notes');
     });
 
     it('uses custom model from constructor', async () => {
@@ -280,6 +365,57 @@ describe('OpenClawClient', () => {
     it('throws OpenClawConnectionError on network failure', async () => {
       fetchSpy.mockRejectedValue(new TypeError('fetch failed'));
       await expect(client.chat('test')).rejects.toThrow(OpenClawConnectionError);
+    });
+
+    it('names the underlying network error instead of a bare "fetch failed"', async () => {
+      const cause = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:18789'), {
+        code: 'ECONNREFUSED',
+      });
+      fetchSpy.mockRejectedValue(new TypeError('fetch failed', { cause }));
+      await expect(client.chat('test')).rejects.toThrow(/ECONNREFUSED/);
+    });
+
+    function mockErrorResponse(status: number, statusText: string, body: string) {
+      fetchSpy.mockResolvedValue({
+        ok: false,
+        status,
+        statusText,
+        headers: { get: () => null },
+        text: () => Promise.resolve(body),
+      });
+    }
+
+    it('passes the gateway error message on to the caller', async () => {
+      mockErrorResponse(
+        400,
+        'Bad Request',
+        JSON.stringify({
+          error: { message: 'Unknown agent "sales"', type: 'invalid_request_error' },
+        })
+      );
+      await expect(client.chat('test')).rejects.toThrow(/Unknown agent "sales"/);
+    });
+
+    it('passes the gateway error message on for a streamed request too', async () => {
+      mockErrorResponse(429, 'Too Many Requests', '{"error":{"message":"rate limit reached"}}');
+      await expect(client.chat('test', { onDelta: () => {} })).rejects.toThrow(
+        /rate limit reached/
+      );
+    });
+
+    it('explains a 401 as a token problem and a 404 as a disabled endpoint', async () => {
+      mockErrorResponse(401, 'Unauthorized', '');
+      await expect(client.chat('test')).rejects.toThrow(/OPENCLAW_GATEWAY_TOKEN/);
+      mockErrorResponse(404, 'Not Found', 'Not Found');
+      await expect(client.chat('test')).rejects.toThrow(/chatCompletions/);
+    });
+
+    it('does not quote an HTML error page or an oversized body', async () => {
+      mockErrorResponse(502, 'Bad Gateway', '<html><body>nginx</body></html>');
+      await expect(client.chat('test')).rejects.toThrow(/^API request failed: 502 Bad Gateway\.$/);
+      mockErrorResponse(500, 'Internal Server Error', 'x'.repeat(5000));
+      const error = await client.chat('test').catch((e: Error) => e);
+      expect((error as Error).message.length).toBeLessThan(700);
     });
 
     it('throws OpenClawConnectionError on timeout (AbortError)', async () => {
@@ -442,6 +578,63 @@ describe('OpenClawClient', () => {
 
       const result = await client.chat('hi', { onDelta: () => {} });
       expect(result.response).toBe('done');
+    });
+
+    it('returns a finished answer when the gateway keeps the stream open afterwards', async () => {
+      // finish_reason, then a heartbeat, then silence. The heartbeat used to
+      // re-arm the full idle timeout, so the completed answer was thrown away
+      // and reported as "timed out".
+      const encoder = new TextEncoder();
+      fetchSpy.mockImplementation((_url: string, init: RequestInit) => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'data: {"choices":[{"delta":{"content":"all done"},"finish_reason":"stop"}]}\n'
+              )
+            );
+            setTimeout(() => controller.enqueue(encoder.encode(': keep-alive\n')), 20);
+            init.signal?.addEventListener('abort', () =>
+              controller.error(new DOMException('aborted', 'AbortError'))
+            );
+          },
+        });
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          headers: { get: () => null },
+          body,
+        });
+      });
+
+      vi.useFakeTimers();
+      try {
+        const slowClient = new OpenClawClient('https://openclaw.example.com', {
+          timeoutMs: 60_000,
+        });
+        const promise = slowClient.chat('hi', { onDelta: () => {} });
+        const outcome = promise.then(
+          (value) => ({ value }),
+          (error: Error) => ({ error })
+        );
+        await vi.advanceTimersByTimeAsync(61_000);
+        const settled = await outcome;
+        expect(settled).toEqual({ value: expect.objectContaining({ response: 'all done' }) });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('flags a streamed answer cut off at the token limit', async () => {
+      mockStreamResponse([
+        'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]}\n',
+        'data: {"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}\n',
+      ]);
+
+      const result = await client.chat('hi', { onDelta: () => {} });
+      expect(result.response).toBe('partial');
+      expect(result.truncated).toBe(true);
     });
 
     it('splits on lone CR terminators', async () => {

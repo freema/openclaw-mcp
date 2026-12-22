@@ -22,10 +22,13 @@ export async function handleOpenclawStatus(
   try {
     const resolved = registry.resolve(instanceName);
     const response = await resolved.client.health();
-    return jsonResponse({
+    const result = jsonResponse({
       ...response,
       instance: resolved.name,
     });
+    // An unusable gateway (bad token, disabled endpoint, 5xx) is a failed
+    // status check, not a success with "error" buried in the JSON.
+    return response.status === 'ok' ? result : { ...result, isError: true };
   } catch (error) {
     return errorResponse(
       error instanceof Error ? error.message : 'Failed to get status from OpenClaw'

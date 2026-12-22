@@ -1,4 +1,5 @@
 import type { InstanceRegistry } from '../../openclaw/registry.js';
+import { formatChatAnswer } from '../../openclaw/client.js';
 import { successResponse, errorResponse, type ToolResponse } from '../../utils/response-helpers.js';
 import { validateInputIsObject, validateMessage, validateId } from '../../utils/validation.js';
 
@@ -36,7 +37,7 @@ export async function handleOpenclawChat(
   try {
     const { client } = registry.resolve(instanceName);
     const response = await client.chat(msgResult.value, { sessionId });
-    return successResponse(response.response);
+    return successResponse(formatChatAnswer(response));
   } catch (error) {
     return errorResponse(error instanceof Error ? error.message : 'Failed to chat with OpenClaw');
   }

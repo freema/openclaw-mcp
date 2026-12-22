@@ -1,5 +1,5 @@
 import { OpenClawConnectionError, OpenClawApiError } from '../utils/errors.js';
-import { logDebug, isDebugEnabled } from '../utils/logger.js';
+import { logDebug } from '../utils/logger.js';
 import type {
   OpenClawHealthResponse,
   OpenClawChatResponse,
@@ -10,6 +10,68 @@ import type {
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_RESPONSE_SIZE_BYTES = 10 * 1024 * 1024; // 10MB
 const MAX_DEBUG_BODY_LENGTH = 4096;
+/** How much of a gateway error body is quoted back to the caller. */
+const MAX_ERROR_DETAIL_LENGTH = 500;
+/** Appended to an answer the gateway cut off at its output-token limit. */
+export const TRUNCATION_NOTE =
+  '[Note: the gateway stopped this answer at its output token limit (finish_reason: length), ' +
+  'so it is incomplete. Ask it to continue, or raise the limit in OpenClaw.]';
+
+/** Answer text for the caller, with a visible marker when it was cut off. */
+export function formatChatAnswer(response: OpenClawChatResponse): string {
+  if (!response.truncated) return response.response;
+  return response.response ? `${response.response}\n\n${TRUNCATION_NOTE}` : TRUNCATION_NOTE;
+}
+
+/**
+ * HTTP header values must be Latin-1 (fetch throws a TypeError otherwise, which
+ * used to surface as "Failed to connect"). Printable ASCII is sent unchanged;
+ * anything else is percent-encoded so the same session id always maps to the
+ * same header value.
+ */
+export function toHeaderSafe(value: string): string {
+  return /^[\x20-\x7E]*$/.test(value) ? value : encodeURIComponent(value);
+}
+
+/** Pull a human-readable message out of a gateway error body. */
+function extractErrorDetail(body: string): string {
+  const trimmed = body.trim();
+  if (!trimmed) return '';
+  let detail = trimmed;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: { message?: unknown } | string;
+      message?: unknown;
+    };
+    const fromError = typeof parsed.error === 'string' ? parsed.error : parsed.error?.message;
+    const candidate = fromError ?? parsed.message;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      detail = candidate.trim();
+    }
+  } catch {
+    // Not JSON: quote the raw text, unless it is an HTML error page.
+    if (/^\s*</.test(trimmed)) return '';
+  }
+  // eslint-disable-next-line no-control-regex
+  detail = detail.replace(/[\x00-\x1F\x7F]+/g, ' ');
+  return detail.length > MAX_ERROR_DETAIL_LENGTH
+    ? `${detail.slice(0, MAX_ERROR_DETAIL_LENGTH)}…`
+    : detail;
+}
+
+/** What the operator should check for a given gateway status. */
+function hintForStatus(status: number): string {
+  if (status === 401 || status === 403) {
+    return ' The gateway rejected the credentials: check OPENCLAW_GATEWAY_TOKEN.';
+  }
+  if (status === 404 || status === 405) {
+    return (
+      ' The OpenAI-compatible endpoint is not available: check OPENCLAW_URL and enable ' +
+      'gateway.http.endpoints.chatCompletions.enabled in the OpenClaw config.'
+    );
+  }
+  return '';
+}
 /**
  * Hard ceiling on a streamed request. The idle timeout alone is not enough:
  * a gateway that emits heartbeats forever would otherwise hold a task slot
@@ -123,8 +185,39 @@ export class OpenClawClient {
       }
       return new OpenClawConnectionError(`Request to OpenClaw timed out after ${this.timeoutMs}ms`);
     }
+    // Node's fetch reports every network failure as "fetch failed" and keeps
+    // the real reason (ECONNREFUSED, ENOTFOUND, certificate errors) in `cause`.
+    let reason = error instanceof Error ? error.message : 'Unknown error';
+    const underlying = error instanceof Error ? (error.cause as unknown) : undefined;
+    if (underlying && typeof underlying === 'object') {
+      const { code, message } = underlying as { code?: unknown; message?: unknown };
+      const detail = [code, message].filter((part) => typeof part === 'string' && part).join(' ');
+      if (detail && !reason.includes(detail)) reason = `${reason} (${detail})`;
+    }
     return new OpenClawConnectionError(
-      `Failed to connect to OpenClaw at ${this.baseUrl}: ${error instanceof Error ? error.message : 'Unknown error'}`
+      `Failed to connect to OpenClaw at ${this.baseUrl}: ${reason}`
+    );
+  }
+
+  /** Build the error for a non-2xx gateway response, quoting what the gateway said. */
+  private async toApiError(response: Response): Promise<OpenClawApiError> {
+    let detail = '';
+    try {
+      const contentLength = response.headers?.get?.('content-length');
+      if (!contentLength || parseInt(contentLength, 10) <= MAX_RESPONSE_SIZE_BYTES) {
+        const errorBody = typeof response.text === 'function' ? await response.text() : '';
+        logDebug(() => `Response error (${response.status}): ${this.truncateForLog(errorBody)}`);
+        detail = extractErrorDetail(errorBody);
+      }
+    } catch {
+      // The body is only extra context; the status alone is still reported.
+    }
+    const statusText = response.statusText ? ` ${response.statusText}` : '';
+    return new OpenClawApiError(
+      `API request failed: ${response.status}${statusText}.` +
+        (detail ? ` Gateway said: ${detail}.` : '') +
+        hintForStatus(response.status),
+      response.status
     );
   }
 
@@ -155,21 +248,7 @@ export class OpenClawClient {
       });
 
       if (!response.ok) {
-        if (isDebugEnabled()) {
-          const contentLength = response.headers.get('content-length');
-          if (!contentLength || parseInt(contentLength, 10) <= MAX_RESPONSE_SIZE_BYTES) {
-            const errorBody = await response.text();
-            if (errorBody.length <= MAX_RESPONSE_SIZE_BYTES) {
-              logDebug(
-                () => `Response error (${response.status}): ${this.truncateForLog(errorBody)}`
-              );
-            }
-          }
-        }
-        throw new OpenClawApiError(
-          `API request failed: ${response.status} ${response.statusText}`,
-          response.status
-        );
+        throw await this.toApiError(response);
       }
 
       logDebug(() => `Response: ${response.status} ${response.statusText}`);
@@ -197,15 +276,8 @@ export class OpenClawClient {
     }
   }
 
-  /**
-   * Check gateway health by sending a minimal chat completion request.
-   * A 400 Bad Request means the gateway is alive (it parsed JSON, rejected input).
-   * A successful response also means healthy.
-   * Connection errors mean the gateway is down.
-   */
-  async health(): Promise<OpenClawHealthResponse> {
-    const url = `${this.baseUrl}/v1/chat/completions`;
-
+  /** One status probe; returns the HTTP status or throws a connection error. */
+  private async probe(path: string, init: RequestInit): Promise<number> {
     const controller = new AbortController();
     let abortCause: AbortCause | undefined;
     const timeout = setTimeout(() => {
@@ -214,28 +286,68 @@ export class OpenClawClient {
     }, this.timeoutMs);
 
     try {
-      const response = await fetch(url, {
-        method: 'POST',
+      const response = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
         signal: controller.signal,
         headers: this.buildHeaders(),
-        body: JSON.stringify({
-          model: 'health-check',
-          messages: [],
-          max_tokens: 1,
-        }),
       });
-
-      // Both 200 and 400 mean the gateway is alive and processing requests
-      if (response.status >= 200 && response.status < 500) {
-        return { status: 'ok', message: `Gateway responding (HTTP ${response.status})` };
-      }
-
-      return { status: 'error', message: `Gateway error (HTTP ${response.status})` };
+      // Drain the body so the connection can be reused.
+      await response.body?.cancel?.().catch(() => {});
+      return response.status;
     } catch (error) {
       throw this.toConnectionError(error, abortCause);
     } finally {
       clearTimeout(timeout);
     }
+  }
+
+  /**
+   * Check that the gateway is reachable AND that chat would work.
+   *
+   * The probe is `GET /v1/models`, which needs the same token and the same
+   * OpenAI-compatible HTTP surface as chat but runs no agent. A gateway that
+   * does not serve `/v1/models` (404/405) is probed once more with an empty
+   * chat completion, which a working endpoint rejects with 400.
+   *
+   * Before 2.0.1 every status below 500 counted as "ok", so a wrong token
+   * (401) or a disabled endpoint (404/405) was reported as healthy.
+   * Connection errors are thrown.
+   */
+  async health(): Promise<OpenClawHealthResponse> {
+    let status = await this.probe('/v1/models', { method: 'GET' });
+    let chatProbe = false;
+
+    if (status === 404 || status === 405) {
+      chatProbe = true;
+      status = await this.probe('/v1/chat/completions', {
+        method: 'POST',
+        body: JSON.stringify({ model: 'health-check', messages: [], max_tokens: 1 }),
+      });
+    }
+
+    if (status === 401 || status === 403) {
+      return {
+        status: 'error',
+        message:
+          `Gateway rejected the credentials (HTTP ${status}). Check OPENCLAW_GATEWAY_TOKEN ` +
+          'against the token configured in OpenClaw.',
+      };
+    }
+    if (status === 404 || status === 405) {
+      return {
+        status: 'error',
+        message:
+          `Gateway is reachable but the chat endpoint is not available (HTTP ${status}). ` +
+          'Check OPENCLAW_URL and enable gateway.http.endpoints.chatCompletions.enabled ' +
+          'in the OpenClaw config.',
+      };
+    }
+    // 2xx: endpoint served the request. 400 on the chat probe: the endpoint
+    // parsed the request and rejected the empty input, so it is alive.
+    if ((status >= 200 && status < 300) || (chatProbe && status === 400)) {
+      return { status: 'ok', message: `Gateway responding (HTTP ${status})` };
+    }
+    return { status: 'error', message: `Gateway error (HTTP ${status})` };
   }
 
   /**
@@ -250,7 +362,8 @@ export class OpenClawClient {
     const body: Record<string, unknown> = {
       model: this.model,
       messages: [{ role: 'user', content: message }],
-      max_tokens: 4096,
+      // No max_tokens: a hard-coded 4096 silently cut long answers short. The
+      // gateway applies the limit configured for the agent/model.
     };
     if (streaming) {
       body.stream = true;
@@ -261,7 +374,7 @@ export class OpenClawClient {
 
     const headers: Record<string, string> = {};
     if (sessionId) {
-      headers['x-openclaw-session-key'] = sessionId;
+      headers['x-openclaw-session-key'] = toHeaderSafe(sessionId);
     }
     if (streaming) {
       // Without this a strict gateway may answer with a plain JSON body,
@@ -277,11 +390,13 @@ export class OpenClawClient {
         signal: signal ?? null,
       });
 
-      const content = completion.choices?.[0]?.message?.content ?? '';
+      const choice = completion.choices?.[0];
+      const content = choice?.message?.content ?? '';
       return {
         response: content,
         model: completion.model,
         usage: completion.usage,
+        ...(choice?.finish_reason === 'length' ? { truncated: true } : {}),
       };
     }
 
@@ -302,11 +417,28 @@ export class OpenClawClient {
     let abortCause: AbortCause | undefined;
     // Idle timeout: reset on every received chunk, so slow-but-alive gateway
     // work is not killed while a silent/dead connection still aborts.
+    // Hoisted so the timers and the catch can see whether the answer is
+    // already complete.
+    let accumulated = '';
+    let model: string | undefined;
+    let usage: OpenClawChatResponse['usage'];
+    let finishReason: string | null | undefined;
+    const result = (): OpenClawChatResponse => ({
+      response: accumulated,
+      model,
+      usage,
+      ...(finishReason === 'length' ? { truncated: true } : {}),
+    });
+
     let idleTimer = setTimeout(() => {
       abortCause = 'idle';
       controller.abort();
     }, this.timeoutMs);
     const resetIdle = () => {
+      // Once the answer is complete only the short grace timer may run. A
+      // heartbeat or stray chunk after finish_reason must not re-arm the full
+      // idle timeout, or a finished answer ends up reported as a timeout.
+      if (finishReason) return;
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         abortCause = 'idle';
@@ -330,13 +462,6 @@ export class OpenClawClient {
       }, FINISH_GRACE_MS);
     };
 
-    // Hoisted so the catch can still return a completed answer if the grace
-    // window below expires before the trailing chunk arrives.
-    let accumulated = '';
-    let model: string | undefined;
-    let usage: OpenClawChatResponse['usage'];
-    let finishReason: string | null | undefined;
-
     try {
       const response = await fetch(url, {
         method: 'POST',
@@ -346,10 +471,7 @@ export class OpenClawClient {
       });
 
       if (!response.ok) {
-        throw new OpenClawApiError(
-          `API request failed: ${response.status} ${response.statusText}`,
-          response.status
-        );
+        throw await this.toApiError(response);
       }
 
       if (!response.body) {
@@ -470,16 +592,17 @@ export class OpenClawClient {
       }
 
       logDebug(() => `Stream complete (${accumulated.length} chars, finish=${finishReason})`);
-      return { response: accumulated, model, usage };
+      return result();
     } catch (error) {
       if (error instanceof OpenClawApiError) {
         throw error;
       }
       // The grace window expiring is not a failure: the answer was already
       // complete, only the optional trailing usage chunk never arrived.
-      if (abortCause === 'finish-grace' && finishReason) {
+      // The same holds for any of our own timers firing after finish_reason.
+      if (abortCause !== undefined && finishReason) {
         logDebug(() => `Stream complete without trailing usage (${accumulated.length} chars)`);
-        return { response: accumulated, model, usage };
+        return result();
       }
       throw this.toConnectionError(error, abortCause, signal);
     } finally {
