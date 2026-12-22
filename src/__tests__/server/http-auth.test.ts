@@ -71,6 +71,50 @@ describe('resolveHttpAuth', () => {
     expect(resolveHttpAuth(input({ clientId: 'openclaw' })).ok).toBe(false);
   });
 
+  describe('DCR on a loopback bind that is public through a proxy', () => {
+    const creds = { clientId: 'openclaw', clientSecret: SECRET, allowDcr: true, host: '127.0.0.1' };
+
+    it('still allows DCR for a purely local setup', () => {
+      expect(resolveHttpAuth(input(creds)).ok).toBe(true);
+      expect(
+        resolveHttpAuth(
+          input({
+            ...creds,
+            issuerUrl: 'http://localhost:3000',
+            allowedHosts: ['localhost', '127.0.0.1:3000', '[::1]:3000'],
+            trustProxy: false,
+          })
+        ).ok
+      ).toBe(true);
+    });
+
+    it.each([
+      [
+        'a public ALLOWED_HOSTS entry',
+        { allowedHosts: ['localhost', 'mcp.example.com'] },
+        'ALLOWED_HOSTS',
+      ],
+      ['a public MCP_ISSUER_URL', { issuerUrl: 'https://mcp.example.com' }, 'MCP_ISSUER_URL'],
+      ['TRUST_PROXY=1', { trustProxy: 1 }, 'TRUST_PROXY'],
+      ['TRUST_PROXY as a CIDR', { trustProxy: '10.0.0.0/8' }, 'TRUST_PROXY'],
+    ])('refuses DCR with %s unless the public opt-in is set', (_name, extra, mentioned) => {
+      const refused = resolveHttpAuth(input({ ...creds, ...extra }));
+      expect(refused.ok).toBe(false);
+      expect(refused.ok === false && refused.error).toContain(mentioned);
+      expect(refused.ok === false && refused.error).toContain('MCP_DANGEROUSLY_ALLOW_DCR_PUBLIC');
+
+      expect(resolveHttpAuth(input({ ...creds, ...extra, allowDcrPublic: true })).ok).toBe(true);
+    });
+
+    it('does not apply the check when DCR is off', () => {
+      expect(
+        resolveHttpAuth(
+          input({ ...creds, allowDcr: false, issuerUrl: 'https://mcp.example.com', trustProxy: 1 })
+        ).ok
+      ).toBe(true);
+    });
+  });
+
   it('keeps refusing DCR on a non-loopback bind without the public opt-in', () => {
     const creds = { clientId: 'openclaw', clientSecret: SECRET, allowDcr: true };
     expect(resolveHttpAuth(input({ ...creds, host: '0.0.0.0' })).ok).toBe(false);

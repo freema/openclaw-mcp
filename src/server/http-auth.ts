@@ -20,6 +20,12 @@ export interface HttpAuthInput {
   redirectUris: string[] | undefined;
   allowDcr: boolean;
   allowDcrPublic: boolean;
+  /** MCP_ISSUER_URL. A non-loopback issuer means clients reach the server from outside. */
+  issuerUrl?: string | undefined;
+  /** ALLOWED_HOSTS, already split. A non-loopback entry means a proxy forwards a public Host. */
+  allowedHosts?: string[] | undefined;
+  /** TRUST_PROXY, already parsed. Anything but unset/false means a reverse proxy is in front. */
+  trustProxy?: boolean | number | string | undefined;
 }
 
 export type HttpAuthResolution =
@@ -31,6 +37,49 @@ const MIN_CLIENT_SECRET_LENGTH = 32;
 
 export function isLoopbackHost(host: string): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+/** Hostname of a `host[:port]` / `[v6]:port` / bare-v6 value, lower-cased. */
+function hostnameOf(value: string): string {
+  const trimmed = value.trim().toLowerCase();
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(trimmed);
+  if (bracketed) return bracketed[1];
+  // A bare IPv6 address has several colons; only strip a port from host:port.
+  if ((trimmed.match(/:/g) ?? []).length === 1) return trimmed.replace(/:\d+$/, '');
+  return trimmed;
+}
+
+/**
+ * Why this configuration is reachable from beyond loopback, or `undefined`
+ * when it is not. The bind address alone is not enough: a server bound to
+ * 127.0.0.1 behind a reverse proxy or tunnel is public all the same, and that
+ * setup is exactly what MCP_ISSUER_URL, ALLOWED_HOSTS and TRUST_PROXY are for.
+ */
+export function publicExposureReason(
+  input: Pick<HttpAuthInput, 'host' | 'issuerUrl' | 'allowedHosts' | 'trustProxy'>
+): string | undefined {
+  if (!isLoopbackHost(hostnameOf(input.host))) {
+    return `HOST="${input.host}" is not loopback`;
+  }
+  if (input.issuerUrl) {
+    let issuerHost: string | undefined;
+    try {
+      issuerHost = hostnameOf(new URL(input.issuerUrl).hostname);
+    } catch {
+      // An unparseable issuer is rejected elsewhere; treat it as public here.
+    }
+    if (!issuerHost || !isLoopbackHost(issuerHost)) {
+      return `MCP_ISSUER_URL="${input.issuerUrl}" is not a loopback address`;
+    }
+  }
+  const publicHost = input.allowedHosts?.find((host) => !isLoopbackHost(hostnameOf(host)));
+  if (publicHost) {
+    return `ALLOWED_HOSTS contains the non-loopback host "${publicHost}"`;
+  }
+  if (input.trustProxy !== undefined && input.trustProxy !== false && input.trustProxy !== 0) {
+    return `TRUST_PROXY="${String(input.trustProxy)}" says a reverse proxy is in front`;
+  }
+  return undefined;
 }
 
 export function resolveHttpAuth(input: HttpAuthInput): HttpAuthResolution {
@@ -98,15 +147,18 @@ export function resolveHttpAuth(input: HttpAuthInput): HttpAuthResolution {
 
   if (input.allowDcr) {
     // DCR + auto-approve = any reachable client can self-register and obtain
-    // a bearer token without user interaction. Refuse to bind non-loopback
-    // hosts unless the operator explicitly opts in via the escape hatch.
-    if (!isLoopbackHost(input.host) && !input.allowDcrPublic) {
+    // a bearer token without user interaction. Refuse any configuration that
+    // is reachable from beyond loopback unless the operator explicitly opts
+    // in via the escape hatch.
+    const exposure = publicExposureReason(input);
+    if (exposure && !input.allowDcrPublic) {
       return {
         ok: false,
         error:
-          `MCP_DANGEROUSLY_ALLOW_DCR=true is set but HOST="${input.host}" is not loopback. ` +
-          'Dynamic Client Registration combined with a publicly reachable bind allows ' +
-          'anyone on the network to obtain a token. Bind to 127.0.0.1, or set ' +
+          `MCP_DANGEROUSLY_ALLOW_DCR=true is set but ${exposure}. ` +
+          'Dynamic Client Registration combined with a publicly reachable server allows ' +
+          'anyone who can reach it to obtain a token. Keep the server loopback-only ' +
+          '(HOST=127.0.0.1, no public MCP_ISSUER_URL / ALLOWED_HOSTS / TRUST_PROXY), or set ' +
           'MCP_DANGEROUSLY_ALLOW_DCR_PUBLIC=true to override. Refusing to start.',
       };
     }
@@ -117,7 +169,7 @@ export function resolveHttpAuth(input: HttpAuthInput): HttpAuthResolution {
     );
     if (input.allowDcrPublic) {
       warnings.push(
-        'WARNING: MCP_DANGEROUSLY_ALLOW_DCR_PUBLIC=true — DCR is exposed on a non-loopback bind. ' +
+        'WARNING: MCP_DANGEROUSLY_ALLOW_DCR_PUBLIC=true — DCR is exposed beyond loopback. ' +
           'You have explicitly accepted the risk.'
       );
     }

@@ -84,6 +84,9 @@ async function main() {
       redirectUris: args.redirectUris,
       allowDcr: args.allowDcr,
       allowDcrPublic: process.env.MCP_DANGEROUSLY_ALLOW_DCR_PUBLIC === 'true',
+      issuerUrl: args.issuerUrl,
+      allowedHosts: httpConfig.allowedHosts,
+      trustProxy: httpConfig.trustProxy,
     });
     if (auth.ok === false) {
       logError(auth.error);

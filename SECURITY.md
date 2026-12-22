@@ -67,7 +67,9 @@ How it works, and what it does not do:
 - **Dynamic Client Registration is off.** `MCP_DANGEROUSLY_ALLOW_DCR=true`
   enables it for clients that need it (Cursor, Windsurf). Combined with the
   automatic approval it lets anyone who can reach the server obtain a token, so
-  the server refuses to start with DCR on a non-loopback bind unless
+  the server refuses to start with DCR when it is reachable from beyond
+  loopback (non-loopback `HOST`, a non-loopback `MCP_ISSUER_URL` or
+  `ALLOWED_HOSTS` entry, or `TRUST_PROXY` set) unless
   `MCP_DANGEROUSLY_ALLOW_DCR_PUBLIC=true` is also set.
 - **No auth at all** is only possible with the explicit
   `MCP_DANGEROUSLY_DISABLE_AUTH=true`, for setups where a proxy in front
