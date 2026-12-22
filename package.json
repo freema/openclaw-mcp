@@ -1,13 +1,12 @@
 {
   "name": "openclaw-mcp",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "mcpName": "io.github.freema/openclaw-mcp",
   "description": "Model Context Protocol (MCP) server for OpenClaw AI assistant integration",
   "author": "Tomáš Grasl <https://www.tomasgrasl.cz/>",
   "license": "MIT",
   "type": "module",
   "main": "dist/index.js",
-  "types": "dist/index.d.ts",
   "bin": {
     "openclaw-mcp": "./dist/index.js"
   },
@@ -67,6 +66,7 @@
   "files": [
     "dist",
     "docs",
+    "!docs/assets/*.gif",
     "README.md",
     "LICENSE",
     "plugins"

@@ -8,6 +8,73 @@ at the end; earlier releases are described in the
 "Upgrading" sections of the [README](README.md#security). The 2.0.0-beta
 entries record how the 2.0 line got here.
 
+## 2.0.1 — unreleased
+
+Bug-fix and hardening release. Tool names and inputs are unchanged. One
+configuration can now refuse to start (see "Dynamic Client Registration").
+
+### Security
+
+- **`--help` no longer prints secrets.** `OPENCLAW_GATEWAY_TOKEN` and
+  `MCP_CLIENT_SECRET` were shown as option defaults in the help output, so they
+  ended up on the terminal and in CI logs. They are still read from the
+  environment. If you ran `--help` with these set somewhere that keeps output
+  (CI, shared shell history, a pasted bug report), rotate them.
+- **Dynamic Client Registration behind a proxy needs the public opt-in.** The
+  check that refuses `MCP_DANGEROUSLY_ALLOW_DCR=true` on a public server looked
+  only at `HOST`. A server bound to `127.0.0.1` behind a reverse proxy or
+  tunnel passed it. A non-loopback `MCP_ISSUER_URL`, a non-loopback
+  `ALLOWED_HOSTS` entry or a set `TRUST_PROXY` now count as public too, and the
+  server refuses to start unless `MCP_DANGEROUSLY_ALLOW_DCR_PUBLIC=true` is
+  set. The default configuration (DCR off) is not affected.
+
+### Fixed
+
+- **Cursor can sign in.** A custom-scheme OAuth callback such as
+  `cursor://anysphere.cursor-mcp/oauth/callback` was rejected with HTTP 400
+  even when listed in `MCP_REDIRECT_URIS`. It is now accepted when listed
+  there exactly; `javascript:`, `data:` and `file:` stay refused, and plain
+  `http://` stays loopback-only.
+- **`openclaw_status` tells the truth.** It reported `ok` for any gateway
+  answer below HTTP 500, including a rejected token (401) and a disabled chat
+  endpoint (404/405). It now probes `GET /v1/models` (falling back to an empty
+  chat request on gateways that do not serve it), reports those cases as
+  errors with what to check, and marks the tool result as an error.
+- **Gateway errors reach the user.** A failed request now quotes the gateway's
+  own error message and adds a hint for 401/403 and 404/405. A refused
+  connection names the cause (`ECONNREFUSED`, `ENOTFOUND`, …) instead of a
+  bare `fetch failed`.
+- **No hard-coded `max_tokens: 4096`.** Long answers were cut at 4096 tokens
+  regardless of the gateway's configuration. The request no longer sets the
+  field, so the limit configured in OpenClaw applies.
+- **A cut-off answer says so.** When the gateway stops at its token limit
+  (`finish_reason: length`), `openclaw_chat` and the async task result end
+  with a note that the answer is incomplete.
+- **A finished streamed answer is no longer reported as a timeout** when the
+  gateway keeps the connection open after `finish_reason` and sends anything
+  else (a heartbeat, a late chunk).
+- **`session_id` with characters outside Latin-1** (for example `příprava`)
+  failed with "Failed to connect". The session header is percent-encoded when
+  it is not printable ASCII. An existing session id that contains accented
+  Latin-1 characters maps to a new gateway session after this change; ASCII
+  ids are unaffected.
+- **The stdio server exits when the client disconnects.** After an async task
+  had been created, the task poller kept the process alive forever.
+- **A non-numeric timeout** (`OPENCLAW_TIMEOUT_MS=2m`, `--timeout abc`) made
+  every request time out immediately. The server now refuses to start with a
+  clear message. Configuration errors are printed as one line, not a stack
+  trace.
+
+### Packaging
+
+- MCP Registry: the Docker package is launched with `--transport stdio` (the
+  image defaults to HTTP, which refuses to start without OAuth credentials),
+  defaults `OPENCLAW_URL` to `http://host.docker.internal:18789`, and both
+  packages document `OPENCLAW_AGENT_ID`.
+- `package.json` no longer points `types` at a file that is not built.
+- The demo GIF is no longer shipped in the npm package (1.3 MB → 0.4 MB
+  unpacked).
+
 ## 2.0.0 — 2026-11-23
 
 First stable release of the 2.0 line: MCP SDK v2, the

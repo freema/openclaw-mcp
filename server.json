@@ -7,14 +7,14 @@
     "url": "https://github.com/freema/openclaw-mcp",
     "source": "github"
   },
-  "version": "2.0.0",
+  "version": "2.0.1",
   "websiteUrl": "https://openclaw-mcp.cloud",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "openclaw-mcp",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "transport": {
         "type": "stdio"
       },
@@ -30,6 +30,11 @@
           "description": "Bearer token for OpenClaw gateway authentication",
           "isRequired": true,
           "isSecret": true
+        },
+        {
+          "name": "OPENCLAW_AGENT_ID",
+          "description": "OpenClaw agent to route requests to (sent as x-openclaw-agent-id), e.g. 'main'",
+          "isRequired": false
         },
         {
           "name": "OPENCLAW_MODEL",
@@ -47,15 +52,15 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/freema/openclaw-mcp:2.0.0",
+      "identifier": "ghcr.io/freema/openclaw-mcp:2.0.1",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "OPENCLAW_URL",
-          "description": "URL of your OpenClaw gateway",
-          "default": "http://127.0.0.1:18789",
+          "description": "URL of your OpenClaw gateway as seen from inside the container (127.0.0.1 would be the container itself)",
+          "default": "http://host.docker.internal:18789",
           "isRequired": true
         },
         {
@@ -65,10 +70,37 @@
           "isSecret": true
         },
         {
+          "name": "OPENCLAW_AGENT_ID",
+          "description": "OpenClaw agent to route requests to (sent as x-openclaw-agent-id), e.g. 'main'",
+          "isRequired": false
+        },
+        {
           "name": "OPENCLAW_MODEL",
           "description": "Model name for chat completions",
           "default": "openclaw",
           "isRequired": false
+        },
+        {
+          "name": "OPENCLAW_TIMEOUT_MS",
+          "description": "Gateway request timeout in milliseconds (idle timeout for streamed async tasks)",
+          "default": "120000",
+          "isRequired": false
+        }
+      ],
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--add-host",
+          "value": "host.docker.internal:host-gateway",
+          "description": "Lets the container reach an OpenClaw gateway running on the Docker host (needed on Linux)"
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio",
+          "description": "The image defaults to the HTTP transport, which needs OAuth credentials; registry clients launch it over stdio"
         }
       ]
     }
