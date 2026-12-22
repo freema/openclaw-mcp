@@ -118,9 +118,16 @@ export class OpenClawClientsStore {
   private client: OAuthClientInformationFull | undefined;
   private dynamicClients = new Map<string, OAuthClientInformationFull>();
   readonly allowDynamicRegistration: boolean;
+  /**
+   * The operator's own MCP_REDIRECT_URIS list (empty when unset). The router
+   * uses it to decide which custom-scheme callbacks (`cursor://…`) it may
+   * redirect to: only ones the operator listed verbatim.
+   */
+  readonly configuredRedirectUris: readonly string[];
 
   constructor(config: AuthProviderConfig) {
     this.allowDynamicRegistration = !!config.allowDynamicRegistration;
+    this.configuredRedirectUris = [...(config.redirectUris ?? [])];
 
     if (config.clientId && config.clientSecret) {
       const redirectUris: string[] =

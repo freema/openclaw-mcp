@@ -167,6 +167,40 @@ export function isSafeRedirectScheme(url: URL): boolean {
   return false;
 }
 
+/** Schemes that execute or read local content; never a redirect target. */
+const FORBIDDEN_REDIRECT_SCHEMES = new Set([
+  'javascript:',
+  'data:',
+  'file:',
+  'vbscript:',
+  'blob:',
+  'about:',
+  'filesystem:',
+  'view-source:',
+]);
+
+/**
+ * Native clients register a private-use URI scheme (RFC 8252 §7.1), e.g.
+ * Cursor's `cursor://anysphere.cursor-mcp/oauth/callback`. Such a callback is
+ * accepted only when the operator listed that exact URI in MCP_REDIRECT_URIS;
+ * it is never accepted through the allow-any fallback or by registration
+ * alone. http(s) keeps going through `isSafeRedirectScheme`.
+ */
+export function isOperatorListedCustomScheme(
+  redirectUri: string,
+  operatorRedirectUris: readonly string[]
+): boolean {
+  let url: URL;
+  try {
+    url = new URL(redirectUri);
+  } catch {
+    return false;
+  }
+  if (url.protocol === 'https:' || url.protocol === 'http:') return false;
+  if (FORBIDDEN_REDIRECT_SCHEMES.has(url.protocol)) return false;
+  return operatorRedirectUris.includes(redirectUri);
+}
+
 function isRedirectUriAllowed(client: OAuthClientInformationFull, redirectUri: string): boolean {
   const uris = client.redirect_uris;
   if (!uris) return false;
@@ -268,10 +302,13 @@ export function createAuthRouter(options: AuthRouterOptions): Router {
       } catch {
         throw new OAuthError(OAuthErrorCode.InvalidRequest, 'Invalid redirect_uri');
       }
-      if (!isSafeRedirectScheme(parsedRedirect)) {
+      if (
+        !isSafeRedirectScheme(parsedRedirect) &&
+        !isOperatorListedCustomScheme(redirectUri, provider.clientsStore.configuredRedirectUris)
+      ) {
         throw new OAuthError(
           OAuthErrorCode.InvalidRequest,
-          'redirect_uri must use https, or http on loopback'
+          'redirect_uri must use https, http on loopback, or a custom scheme listed in MCP_REDIRECT_URIS'
         );
       }
       if (!isRedirectUriAllowed(client, redirectUri)) {
@@ -457,10 +494,14 @@ export function createAuthRouter(options: AuthRouterOptions): Router {
           }
           // A stored javascript:/data: URI would make /authorize a persistent
           // redirect gadget on this server's own origin.
-          if (!isSafeRedirectScheme(parsed)) {
+          if (
+            !isSafeRedirectScheme(parsed) &&
+            !isOperatorListedCustomScheme(uri, provider.clientsStore.configuredRedirectUris)
+          ) {
             throw new OAuthError(
               OAuthErrorCode.InvalidRequest,
-              `redirect_uri must use https, or http on loopback: ${uri}`
+              'redirect_uri must use https, http on loopback, or a custom scheme listed in ' +
+                `MCP_REDIRECT_URIS: ${uri}`
             );
           }
         }

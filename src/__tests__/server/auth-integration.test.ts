@@ -447,6 +447,7 @@ describe('Full OAuth flow with pre-configured client', () => {
 
 describe('Explicit redirect URI allow-list (MCP_REDIRECT_URIS)', () => {
   const ALLOWED_URI = 'https://claude.ai/api/mcp/auth_callback';
+  const CURSOR_URI = 'cursor://anysphere.cursor-mcp/oauth/callback';
   let restrictedServer: http.Server;
   let restrictedBaseUrl: string;
 
@@ -454,7 +455,16 @@ describe('Explicit redirect URI allow-list (MCP_REDIRECT_URIS)', () => {
     const provider = new OpenClawAuthProvider({
       clientId: CLIENT_ID,
       clientSecret: CLIENT_SECRET,
-      redirectUris: [ALLOWED_URI],
+      // javascript:/data:/file: must stay blocked even if an operator lists them.
+      redirectUris: [
+        ALLOWED_URI,
+        CURSOR_URI,
+        'javascript:alert(1)',
+        'data:text/html,x',
+        'file:///etc/passwd',
+        'http://attacker.example/cb',
+      ],
+      allowDynamicRegistration: true,
     });
     const app = express();
     app.use(
@@ -495,6 +505,40 @@ describe('Explicit redirect URI allow-list (MCP_REDIRECT_URIS)', () => {
     const location = new URL(res.headers.get('location')!);
     expect(location.origin + location.pathname).toBe(ALLOWED_URI);
     expect(location.searchParams.get('code')).toBeTruthy();
+  });
+
+  it('redirects to a custom-scheme callback that is listed exactly (Cursor)', async () => {
+    const res = await fetch(authorizeUrlWith(CURSOR_URI), { redirect: 'manual' });
+    expect(res.status).toBe(302);
+    const location = res.headers.get('location')!;
+    expect(location.startsWith(`${CURSOR_URI}?`)).toBe(true);
+    expect(new URL(location).searchParams.get('code')).toBeTruthy();
+  });
+
+  it.each([
+    ['another path on the same scheme', 'cursor://anysphere.cursor-mcp/oauth/other'],
+    ['another host on the same scheme', 'cursor://evil/oauth/callback'],
+    ['an unlisted custom scheme', 'vscode://vendor.ext/callback'],
+    ['a listed javascript: URI', 'javascript:alert(1)'],
+    ['a listed data: URI', 'data:text/html,x'],
+    ['a listed file: URI', 'file:///etc/passwd'],
+    ['listed plain http outside loopback', 'http://attacker.example/cb'],
+  ])('refuses %s', async (_name, uri) => {
+    const res = await fetch(authorizeUrlWith(uri), { redirect: 'manual' });
+    expect(res.status).toBe(400);
+    expect(res.headers.get('location')).toBeNull();
+  });
+
+  it('lets a client register the listed custom-scheme callback, and only that one', async () => {
+    const register = (uri: string) =>
+      fetch(`${restrictedBaseUrl}/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: [uri], token_endpoint_auth_method: 'none' }),
+      });
+    expect((await register(CURSOR_URI)).status).toBe(201);
+    expect((await register('cursor://evil/oauth/callback')).status).toBe(400);
+    expect((await register('javascript:alert(1)')).status).toBe(400);
   });
 
   it('rejects an unlisted redirect_uri', async () => {
