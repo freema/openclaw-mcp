@@ -13,8 +13,15 @@ import {
 } from './server/http.js';
 import { resolveHttpAuth } from './server/http-auth.js';
 
-// Parse CLI arguments
-const args = parseArguments(SERVER_VERSION);
+// Parse CLI arguments. A bad value (OPENCLAW_INSTANCES, a non-numeric timeout)
+// is a configuration error: report it in one line instead of a stack trace.
+let args: ReturnType<typeof parseArguments>;
+try {
+  args = parseArguments(SERVER_VERSION);
+} catch (error) {
+  logError(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
 
 // Enable debug logging if requested
 setDebugEnabled(args.debug);
