@@ -1,10 +1,9 @@
 name: CI
 
+# Manual only. Tests, lint, typecheck and build run locally before a release
+# (`npm run check:all`); Actions minutes are kept for the release workflows.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
