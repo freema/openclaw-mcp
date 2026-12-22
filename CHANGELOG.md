@@ -8,7 +8,7 @@ at the end; earlier releases are described in the
 "Upgrading" sections of the [README](README.md#security). The 2.0.0-beta
 entries record how the 2.0 line got here.
 
-## 2.0.1 — unreleased
+## 2.0.1 — 2026-12-22
 
 Bug-fix and hardening release. Tool names and inputs are unchanged. One
 configuration can now refuse to start (see "Dynamic Client Registration").
