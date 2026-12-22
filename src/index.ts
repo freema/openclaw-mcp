@@ -4,6 +4,7 @@ import { SERVER_NAME, SERVER_VERSION } from './config/constants.js';
 import { log, logError, setDebugEnabled } from './utils/logger.js';
 import { parseArguments } from './cli.js';
 import { InstanceRegistry } from './openclaw/registry.js';
+import { stopTaskProcessor } from './mcp/tools/tasks.js';
 import { createMcpServer, type ToolRegistrationDeps } from './server/mcp-server.js';
 import {
   createHttpServer,
@@ -114,6 +115,18 @@ async function main() {
     };
     (process as NodeJS.Process).on('SIGTERM', shutdownStdio);
     (process as NodeJS.Process).on('SIGINT', shutdownStdio);
+    // The client closing stdin ends the session. Without this the background
+    // task processor's polling loop keeps the event loop alive, so the process
+    // outlives the client once an async task has been created.
+    // Stop the poller and abort task requests, then let the process end by
+    // itself once nothing is in flight; force it down after the request
+    // timeout at the latest.
+    const onStdinClosed = () => {
+      stopTaskProcessor();
+      setTimeout(shutdownStdio, args.timeout + 5000).unref();
+    };
+    process.stdin.once('end', onStdinClosed);
+    process.stdin.once('close', onStdinClosed);
 
     log('OpenClaw MCP server running on stdio');
   }
